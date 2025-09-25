@@ -1,0 +1,11 @@
+[package]
+name = "rt-write-lock"
+version = "0.1.0"
+edition = "2024"
+categories = ["concurrency"]
+LICENSE = ["MIT OR Apache-2.0"]
+keywords = ["real-time", "lock-free", "read-write", "concurrency", "no-std"]
+authors = ["increasing <i@inkreas.ing>"]
+readme = "README.md"
+repository = "https://tangled.sh/did:plc:54jgbo4psy24qu2bk4njtpc4/rt-write-lock/"
+description = "concurrent, realtime write data structure"
