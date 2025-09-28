@@ -46,14 +46,14 @@ mod usage_test {
     }
 
     #[test]
-    #[ignore = "need to find a complete design for preventing forgetting locks"]
+    #[should_panic]
     fn double_write() {
         let mut reader: Reader<u32> = Reader::default();
         let mut writer = reader.get_writer().unwrap();
 
         let write = writer.write();
         core::mem::forget(write);
-        let write = writer.write();
+        writer.write();
     }
 
     #[test]

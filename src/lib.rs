@@ -1,3 +1,13 @@
+// std::mem::forget creates issues because you can run a lock function without running the unlock function
+// i deal with this by tracking for Reader and Writer if they are locked currently. If a new locked is aquired
+// while it's still locked it panics. If Reader or Writer are dropped while locked it also panics.
+//
+// This could be circumvented by leaking Reader or Writer, but this doesn't lead to issues as then it's impossible
+// to aquire a new Reader or Writer, because then the count also wasn't decremented.
+//
+// This panics more often than UB would occur without this detection, but this exact specs is a implementation detail
+// and users just shouldn't forget the Guards.
+
 #![no_std]
 
 extern crate alloc;
@@ -14,14 +24,30 @@ use shared::{Ptr, Shared};
 
 pub struct Reader<T> {
     shared: NonNull<Shared<T>>,
+    locked: bool,
     _owned: PhantomData<T>,
 }
 
 impl<T> Reader<T> {
-    pub fn try_read(&mut self) -> Option<ReadLock<'_, T>> {
+    pub fn try_read(&mut self) -> Option<ReadGuard<'_, T>> {
+        if self.locked {
+            self.locked = false; // don't also panic in the destructor
+            panic!("ReadGuard was forgotten");
+        }
         let shared = self.get_shared();
         let value = shared.try_read();
-        value.map(|value| ReadLock { shared, value })
+        // SAFETY: try_read returned Some to allowed to get a shared ref
+        let value = value.map(|v| unsafe { &*v.get() });
+        if let Some(value) = value {
+            // only set locked if locking actually was successful
+            self.locked = true;
+            Some(ReadGuard {
+                reader: self,
+                value,
+            })
+        } else {
+            None
+        }
     }
 
     fn get_shared(&self) -> &Shared<T> {
@@ -50,6 +76,7 @@ impl<T: Clone> Reader<T> {
         Self {
             shared: Shared::new(value),
             _owned: PhantomData,
+            locked: false,
         }
     }
 }
@@ -59,6 +86,7 @@ impl<T: Default> Default for Reader<T> {
         Self {
             shared: Shared::new_default(),
             _owned: PhantomData,
+            locked: false,
         }
     }
 }
@@ -69,15 +97,16 @@ impl<T> Drop for Reader<T> {
         unsafe {
             Shared::drop(self.shared);
         }
+        assert!(!self.locked, "ReadGuard was forgotten")
     }
 }
 
-pub struct ReadLock<'a, T> {
-    shared: &'a Shared<T>,
+pub struct ReadGuard<'a, T> {
+    reader: &'a mut Reader<T>,
     value: &'a T,
 }
 
-impl<T> Deref for ReadLock<'_, T> {
+impl<T> Deref for ReadGuard<'_, T> {
     type Target = T;
 
     fn deref(&self) -> &Self::Target {
@@ -85,9 +114,10 @@ impl<T> Deref for ReadLock<'_, T> {
     }
 }
 
-impl<T> Drop for ReadLock<'_, T> {
+impl<T> Drop for ReadGuard<'_, T> {
     fn drop(&mut self) {
-        self.shared.remove_current_read();
+        self.reader.locked = false;
+        self.reader.get_shared().remove_current_read();
     }
 }
 
@@ -103,20 +133,21 @@ impl<T> Writer<T> {
         unsafe { self.shared.as_ref() }
     }
 
-    pub fn write(&mut self) -> WriteLock<'_, T> {
-        assert!(
-            !self.locked,
-            "writelock destructor wasn't run. Create a new writer to "
-        );
+    pub fn write(&mut self) -> WriteGuard<'_, T> {
+        if self.locked {
+            self.locked = false; // don't also panic in the destructor
+            panic!("WriteGuard was forgotten");
+        }
+        // locking here is always successfull, so we set it unconditionally
+        self.locked = true;
         let shared = self.get_shared();
         // SAFETY: won't be called again while the mut ref is still live, as the write method needs a mut ref
         let pre_res = unsafe { shared.write() };
         // SAFETY: was just locked
         let value = unsafe { &mut *pre_res.0.get() };
         let ptr = pre_res.1;
-        self.locked = true;
 
-        WriteLock {
+        WriteGuard {
             writer: self,
             value,
             next_read: ptr,
@@ -130,6 +161,7 @@ impl<T> Drop for Writer<T> {
         unsafe {
             Shared::drop(self.shared);
         }
+        assert!(!self.locked, "WriteGuard was forgotten")
     }
 }
 
@@ -141,7 +173,7 @@ unsafe impl<T: Send + Sync> Send for Writer<T> {}
 ///
 /// I still offer DerefMut instead of just taking a new T, because this allows reusing allocations inside of T instead of
 /// dropping and reallocing. This is important for realtime usecases.
-pub struct WriteLock<'a, T> {
+pub struct WriteGuard<'a, T> {
     writer: &'a mut Writer<T>,
     value: &'a mut T,
     // if some: set the next_read bit to the ptr value for unlocking
@@ -151,7 +183,7 @@ pub struct WriteLock<'a, T> {
 
 // i don't really want this. I would prefer to only write, but i need a mut ref to be able to write rt-safe.
 // and for DerefMut i need Deref.
-impl<T> Deref for WriteLock<'_, T> {
+impl<T> Deref for WriteGuard<'_, T> {
     type Target = T;
 
     fn deref(&self) -> &Self::Target {
@@ -159,13 +191,13 @@ impl<T> Deref for WriteLock<'_, T> {
     }
 }
 
-impl<T> DerefMut for WriteLock<'_, T> {
+impl<T> DerefMut for WriteGuard<'_, T> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.value
     }
 }
 
-impl<T> Drop for WriteLock<'_, T> {
+impl<T> Drop for WriteGuard<'_, T> {
     fn drop(&mut self) {
         self.writer.get_shared().unlock_write(self.next_read);
         self.writer.locked = false;

@@ -141,7 +141,8 @@ impl<T: Default> Shared<T> {
 }
 
 impl<T> Shared<T> {
-    pub fn try_read(&self) -> Option<&T> {
+    // returns a unsafecell to allow some lifetime stuff
+    pub fn try_read(&self) -> Option<&UnsafeCell<T>> {
         let result = self
             .state
             .fetch_update(Ordering::Acquire, Ordering::Relaxed, |value| {
@@ -156,8 +157,8 @@ impl<T> Shared<T> {
                 let ptr = State::new(v).get_next_read().unwrap();
                 // SAFETY: atomic was just locked and the read state was set.
                 Some(match ptr {
-                    Ptr::Value1 => unsafe { &*self.value_1.get() },
-                    Ptr::Value2 => unsafe { &*self.value_2.get() },
+                    Ptr::Value1 => &self.value_1,
+                    Ptr::Value2 => &self.value_2,
                 })
             }
             // read isn't allowed
@@ -176,11 +177,9 @@ impl<T> Shared<T> {
             .fetch_update(Ordering::Acquire, Ordering::Acquire, |v| {
                 let state = State::new(v);
                 let current_read = state.get_current_read();
-                // this can be None if WriteLock was forgotten instead of dropped. The state of the library is completely
-                // broken at this point.
-                let next_read = state
-                    .get_next_read()
-                    .expect("Destructor of WriteLock didn't run");
+                // this can't be None because if WriteLock was forgotten instead of dropped the outer API layer panics,
+                // before calling this function
+                let next_read = unsafe { state.get_next_read().unwrap_unchecked() };
 
                 match (current_read, next_read) {
                     (Some(c), n) if c != n => Some(state.disallow_read().0),
